@@ -1,6 +1,6 @@
 # Meridian
 
-```markdown
+
 # Meridian
 
 AI-powered personal finance platform for tracking spending, managing budgets, monitoring investments, and receiving personalized financial insights through a scalable, event-driven architecture.
@@ -13,7 +13,6 @@ AI-powered personal finance platform for tracking spending, managing budgets, mo
 - **Phase 4 — Spending analytics, cash-flow forecasting, and net-worth tracking:** Complete
 - **Phase 5 — Investment portfolio monitoring and intelligent financial alerts:** Complete
 - **Phase 6 — Event-driven processing and background financial analytics:** Complete
-```
 
 
 This covers all 12 milestones of the [full design](docs/): auth, accounts,
