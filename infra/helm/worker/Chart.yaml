@@ -1,0 +1,10 @@
+apiVersion: v2
+name: worker
+description: >
+  Generic chart for Meridian's stateless Kafka consumers/pollers
+  (enrichment, anomaly, notification, market-data). One chart, one
+  values file per service — see docs/adr/0008-service-extraction-boundaries.md
+  for why these are separate deployables in the first place.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

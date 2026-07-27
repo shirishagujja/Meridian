@@ -1,0 +1,11 @@
+# helm install notification-service ./worker -f values-notification.yaml \
+#   --set image.repository=<ecr-url>/meridian-notification-service
+#
+# Fixed replica count, not KEDA — this service fans out to Redis pub/sub,
+# not a downstream Kafka topic other services scale against, and its
+# throughput tracks alert volume closely enough that 2 replicas covers it.
+
+nameOverride: notification-service
+metricsPort: 9102
+existingSecretName: notification-service-secrets
+replicaCount: 2

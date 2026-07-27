@@ -1,0 +1,57 @@
+replicaCount: 2
+
+image:
+  repository: "" # set via --set image.repository=<ecr-url>/meridian-core-api
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+service:
+  port: 8000
+
+serviceAccount:
+  create: true
+  # Filled in by Terraform's `core_api_irsa_role_arn` output — this is what
+  # actually grants the pod Secrets Manager / KMS access, no static AWS keys.
+  eksRoleArn: ""
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 8
+  targetCPUUtilizationPercentage: 70
+
+ingress:
+  enabled: true
+  className: alb
+  host: api.meridian.example.com
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+
+env:
+  ENVIRONMENT: production
+  CORS_ORIGINS: "https://app.meridian.example.com"
+
+# Non-secret config only. Actual secrets (DATABASE_URL, JWT_SECRET,
+# ENCRYPTION_KEY, PLAID_SECRET, OPENAI_API_KEY, ...) come from a
+# pre-existing Kubernetes Secret — deliberately not templated here, so
+# there's no path where `helm template` can accidentally print one.
+existingSecretName: core-api-secrets
+
+livenessProbe:
+  path: /health
+  initialDelaySeconds: 10
+  periodSeconds: 15
+
+readinessProbe:
+  path: /health
+  initialDelaySeconds: 5
+  periodSeconds: 10

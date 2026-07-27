@@ -1,0 +1,43 @@
+# Base defaults — every services/<name>/values-<name>.yaml overrides
+# nameOverride, image.repository, metricsPort, and existingSecretName at
+# minimum. See infra/helm/worker/README.md.
+
+nameOverride: ""
+
+replicaCount: 1
+
+image:
+  repository: ""
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+metricsPort: 9100
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+env: {}
+
+existingSecretName: ""
+
+serviceAccount:
+  create: true
+  eksRoleArn: ""
+
+# KEDA scales on Kafka consumer-group lag rather than CPU — an I/O-bound
+# consumer waiting on Postgres or OpenAI can have near-zero CPU with a huge
+# backlog, which a CPU-based HPA would never see. Off by default since it
+# requires the KEDA operator to already be installed on the cluster.
+keda:
+  enabled: false
+  kafkaBootstrapServers: "redpanda.meridian.svc.cluster.local:9092"
+  consumerGroup: ""
+  topic: ""
+  lagThreshold: 50
+  minReplicas: 1
+  maxReplicas: 10

@@ -1,0 +1,14 @@
+# helm install market-data-service ./worker -f values-market-data.yaml \
+#   --set image.repository=<ecr-url>/meridian-market-data-service
+#
+# A single scheduled poller, not a consumer group — running more than one
+# replica would just mean duplicate API calls against a rate-limited
+# third-party quota for no throughput benefit.
+
+nameOverride: market-data-service
+metricsPort: 9103
+existingSecretName: market-data-service-secrets
+replicaCount: 1
+
+env:
+  POLL_INTERVAL_SECONDS: "300"

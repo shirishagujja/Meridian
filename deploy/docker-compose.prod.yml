@@ -1,0 +1,387 @@
+# Production stack for the single-EC2 deployment. Differences from the
+# dev docker-compose.yml at the repo root:
+#   - no source bind-mounts, no --reload, no dev servers
+#   - only nginx publishes host ports (80/443) — everything else is
+#     reachable only on the internal compose network
+#   - explicit memory/CPU limits per docs/adr/0011-single-ec2-instance-sizing.md
+#   - named volumes for postgres AND redpanda (redpanda has none in dev —
+#     that's fine for a throwaway local stack, not fine here)
+#   - restart policies, log rotation, longer stop_grace_period for consumers
+#
+# Secrets come from /opt/meridian/secrets.env on the host (created once,
+# by hand, over an SSM session — never committed, never in Terraform
+# state). See deploy/secrets.env.example for the template.
+#
+# secrets.env holds DATABASE_URL as one complete connection string (not
+# assembled here from a separate POSTGRES_PASSWORD variable): compose-level
+# ${VAR} interpolation only sees a `.env` file in the invocation directory
+# or an explicit `--env-file`, while `env_file:` only injects into the
+# container's own runtime environment — two different mechanisms that
+# don't share values. Keeping the full DATABASE_URL as one secret avoids
+# depending on which of those two a given value happens to need.
+#
+# Run from /opt/meridian on the host:
+#   docker compose -f deploy/docker-compose.prod.yml up -d --build
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file: [/opt/meridian/secrets.env]
+    environment:
+      POSTGRES_USER: meridian
+      POSTGRES_DB: meridian
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U meridian"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "1.0"
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Bounded, evicting cache — this is not the system of record for
+    # anything, so LRU eviction under memory pressure is the right
+    # failure mode, not an OOM kill.
+    command: ["redis-server", "--maxmemory", "200mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+
+  redpanda:
+    image: redpandadata/redpanda:v24.2.7
+    restart: unless-stopped
+    command:
+      - redpanda
+      - start
+      - --kafka-addr internal://0.0.0.0:9092
+      - --advertise-kafka-addr internal://redpanda:9092
+      - --rpc-addr redpanda:33145
+      - --advertise-rpc-addr redpanda:33145
+      - --smp 1
+      - --memory 640M
+      - --mode dev-container
+      - --default-log-level=warn
+      # Bounded retention — this is a demo box, not a data warehouse.
+      - --set redpanda.log_retention_ms=259200000  # 3 days
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+          cpus: "1.0"
+
+  redpanda-topics:
+    image: redpandadata/redpanda:v24.2.7
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command: >
+      "rpk topic create transactions.ingested transactions.enriched prices.updated
+      alerts.raised insights.generated networth.snapshot.completed
+      --brokers redpanda:9092 --partitions 3 --replicas 1; exit 0"
+    restart: "no"
+    logging: *default-logging
+
+  core-api:
+    build:
+      context: ..
+      dockerfile: apps/core-api/Dockerfile
+    restart: unless-stopped
+    # DATABASE_URL, JWT_SECRET, ENCRYPTION_KEY, PLAID_*, OPENAI_API_KEY all
+    # come from secrets.env directly (full connection string, not built
+    # from a separate POSTGRES_PASSWORD var) — see the note at the top of
+    # this file on why compose-level ${VAR} interpolation is avoided here.
+    env_file: [/opt/meridian/secrets.env]
+    environment:
+      ENVIRONMENT: production
+      REDIS_URL: redis://redis:6379/0
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://tempo:4318
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      redpanda-topics: { condition: service_completed_successfully }
+    command: >
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "1.0"
+
+  web:
+    build:
+      context: ..
+      dockerfile: web/Dockerfile
+      # No NEXT_PUBLIC_API_URL build arg — nginx proxies the API on the
+      # same origin as the frontend, so the browser derives it at runtime
+      # (see web/src/lib/resolve-api-url.ts). Nothing to rebuild if the
+      # domain changes.
+    restart: unless-stopped
+    depends_on:
+      core-api: { condition: service_healthy }
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+          cpus: "0.5"
+
+  enrichment-service:
+    build:
+      context: ..
+      dockerfile: services/enrichment-service/Dockerfile
+    restart: unless-stopped
+    env_file: [/opt/meridian/secrets.env] # provides DATABASE_URL, OPENAI_API_KEY
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://tempo:4318
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      redpanda-topics: { condition: service_completed_successfully }
+    stop_grace_period: 30s # let an in-flight message finish and commit its offset
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9100/metrics')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+          cpus: "0.5"
+
+  anomaly-service:
+    build:
+      context: ..
+      dockerfile: services/anomaly-service/Dockerfile
+    restart: unless-stopped
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://tempo:4318
+    env_file: [/opt/meridian/secrets.env] # provides DATABASE_URL
+    depends_on:
+      postgres: { condition: service_healthy }
+      redpanda-topics: { condition: service_completed_successfully }
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9101/metrics')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+
+  notification-service:
+    build:
+      context: ..
+      dockerfile: services/notification-service/Dockerfile
+    restart: unless-stopped
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+    depends_on:
+      redis: { condition: service_healthy }
+      redpanda-topics: { condition: service_completed_successfully }
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9102/metrics')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+          cpus: "0.3"
+
+  market-data-service:
+    build:
+      context: ..
+      dockerfile: services/market-data-service/Dockerfile
+    restart: unless-stopped
+    env_file: [/opt/meridian/secrets.env] # provides DATABASE_URL, MARKET_DATA_API_KEY
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      MARKET_DATA_BASE_URL: https://api.twelvedata.com
+      POLL_INTERVAL_SECONDS: "300"
+    depends_on:
+      postgres: { condition: service_healthy }
+      redpanda-topics: { condition: service_completed_successfully }
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9103/metrics')"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.3"
+
+  # --- Observability: internal-only. Nothing here is proxied through ---
+  # --- nginx or reachable from the public internet.                  ---
+
+  tempo:
+    image: grafana/tempo:2.6.1
+    restart: unless-stopped
+    command: ["-config.file=/etc/tempo.yml"]
+    # No named volume: traces are short-retention debug telemetry (24h
+    # retention already set in tempo.yml), not business data — losing them
+    # on a container restart is an acceptable, deliberate tradeoff. A named
+    # volume here also isn't as simple as it looks: Tempo's image runs as
+    # a non-root user, and a fresh Docker-managed volume is root-owned by
+    # default, so it'd need an extra init step just to be writable.
+    volumes:
+      - ../observability/tempo/tempo.yml:/etc/tempo.yml:ro
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+          cpus: "0.5"
+
+  prometheus:
+    image: prom/prometheus:v3.0.1
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=1GB
+    volumes:
+      - ../observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.5"
+
+  loki:
+    image: grafana/loki:3.3.2
+    restart: unless-stopped
+    command: ["-config.file=/etc/loki/loki-config.yml"]
+    volumes:
+      - ../observability/loki/loki-config.yml:/etc/loki/loki-config.yml:ro
+      - loki_data:/loki
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+          cpus: "0.5"
+
+  promtail:
+    image: grafana/promtail:3.3.2
+    restart: unless-stopped
+    command: ["-config.file=/etc/promtail/promtail-config.yml"]
+    volumes:
+      - ../observability/promtail/promtail-config.yml:/etc/promtail/promtail-config.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on: [loki]
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "0.2"
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    restart: unless-stopped
+    env_file: [/opt/meridian/secrets.env] # GF_SECURITY_ADMIN_PASSWORD — no anonymous admin in prod
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    volumes:
+      - ../observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on: [prometheus, loki, tempo]
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.3"
+
+  # --- The only service with a host-published port. ---
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - certbot_www:/var/www/certbot:ro
+      - certbot_certs:/etc/letsencrypt:ro
+    depends_on: [web, core-api]
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+          cpus: "0.2"
+
+volumes:
+  postgres_data:
+  redpanda_data:
+  prometheus_data:
+  loki_data:
+  grafana_data:
+  certbot_www:
+  certbot_certs:
