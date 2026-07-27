@@ -1,7 +1,20 @@
 # Meridian
 
-A personal finance and investment platform — the engineering shape of Monarch Money,
-Rocket Money, Empower, and YNAB, with TradingView-style portfolio tracking layered in.
+```markdown
+# Meridian
+
+AI-powered personal finance platform for tracking spending, managing budgets, monitoring investments, and receiving personalized financial insights through a scalable, event-driven architecture.
+
+## Phase Status
+
+- **Phase 1 — Transaction tracking and financial data management:** Complete
+- **Phase 2 — Budgeting, financial goals, and subscription monitoring:** Complete
+- **Phase 3 — Automated transaction categorization and AI-powered recommendations:** Complete
+- **Phase 4 — Spending analytics, cash-flow forecasting, and net-worth tracking:** Complete
+- **Phase 5 — Investment portfolio monitoring and intelligent financial alerts:** Complete
+- **Phase 6 — Event-driven processing and background financial analytics:** Complete
+```
+
 
 This covers all 12 milestones of the [full design](docs/): auth, accounts,
 transactions, Plaid bank integration, budgets, goals, investments, net worth tracking,
